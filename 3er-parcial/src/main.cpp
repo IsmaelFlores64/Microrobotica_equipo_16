@@ -39,6 +39,20 @@ float I_LIM    = 2000;        // mA: para el motor si lo pasa (el L298N aguanta 
 const float V_FUENTE = 12.0;  // V de la fuente (el ACS712 no mide voltaje; se usa para la energía)
 
 // ============================================================
+//                  ACS712 CALIBRACIÓN (divisor 10k/20k = 2/3)
+// ============================================================
+const float ACS_MV_POR_A_NOMINAL = 66.0f * (2.0f / 3.0f);  // 44.0 mV/A en ADC (con divisor)
+const float ACS_CERO_MV_NOMINAL  = 2500.0f * (2.0f / 3.0f); // 1667 mV en ADC (con divisor)
+float ACS_MV_POR_A_CAL = ACS_MV_POR_A_NOMINAL;   // mV/A calibrado en entrada ADC
+float ACS_CERO_MV_CAL  = ACS_CERO_MV_NOMINAL;    // mV en ADC a corriente cero (se mide al encender)
+float ACS_KT           = 10.0;                   // Constante de par del motor Kt (mNm/A) - AJUSTAR
+
+// PI Corriente / Par (Fase 2)
+float Kp_I = 0.5;                // Ganancia proporcional lazo corriente
+float Ki_I = 10.0;               // Ganancia integral lazo corriente
+float integ_I = 0;               // Término integral lazo corriente
+
+// ============================================================
 //                         PINES
 // ============================================================
 const int PIN_ENC_A = 32;          // C1 (fase A)
@@ -80,6 +94,23 @@ float refAplicada = 0, refAnterior = 0, aceleracion = 0;   // para graficar
 // ACS712
 bool  corrOk = false;
 float voltios = V_FUENTE, miliamps = 0;
+
+// ACS712 Filtrado mejorado: media móvil + EMA
+const int ACS_VENTANA = 32;           // ventana media móvil
+float acsBuffer[ACS_VENTANA] = {0};
+int   acsIdx = 0;
+bool  acsBufferFull = false;
+float acsMovingAvg = 0;
+float acsFiltered = 0;
+const float ACS_EMA_ALPHA = 0.15;     // factor EMA (menor = más suave)
+
+// Control de Corriente / Par
+float torqueEstimado = 0;        // mNm = miliamps * Kt / 1000
+float torqueObjetivo = 0;        // mNm (consigna usuario)
+float corrienteObjetivo = 0;     // mA = torqueObjetivo * 1000 / Kt
+bool  modoCorriente = false;     // true = modo control par/corriente
+bool  modoTorque = true;         // true = tc (par mNm), false = ti (corriente mA)
+
 bool  motorInvertido = false;      // se cambia con 'x' (se guarda)
 
 // Sensor FC-51 con antirrebote. La marca se toma en el CENTRO (entre que empieza y termina de detectar)
@@ -152,29 +183,69 @@ bool lcdInit() {
 }
 
 // ============================================================
-//            ACS712-30A (66 mV/A, salida analógica)
+//            ACS712-30A con divisor 10k/20k (2/3) en D34 (ADC1)
+//            66 mV/A en sensor -> 44 mV/A en ADC
+//            2500 mV cero en sensor -> 1667 mV en ADC
 // ============================================================
-const float ACS_MV_POR_A = 66.0;   // versión de 30 A
-const int   ACS_MUESTRAS = 16;     // promedio por lectura
-const float ACS_ALPHA    = 0.2;    // filtro (0..1)
-float acsCeroMv = 2500;            // voltaje sin corriente (se mide al encender)
+const int   ACS_MUESTRAS = 16;     // promedio por lectura raw (ruido ADC)
 
-float acsLeerMv() {
+// Lee voltaje raw en ADC (promedio de ACS_MUESTRAS muestras)
+float acsLeerMvRaw() {
   uint32_t suma = 0;
   for (int i = 0; i < ACS_MUESTRAS; i++) suma += analogReadMilliVolts(PIN_ACS);
   return (float)suma / ACS_MUESTRAS;
 }
-// Mide el cero (¡con el motor PARADO!). Tarda ~0.2 s.
+
+// Mide el cero (¡con el motor PARADO!). Tarda ~0.2 s. Guarda en Preferences.
 void calibrarCeroACS() {
   float suma = 0;
-  for (int i = 0; i < 50; i++) { suma += acsLeerMv(); delay(4); }
-  acsCeroMv = suma / 50;
+  for (int i = 0; i < 100; i++) { suma += acsLeerMvRaw(); delay(2); }
+  ACS_CERO_MV_CAL = suma / 100;
+  acsMovingAvg = ACS_CERO_MV_CAL;
+  acsFiltered = 0;
   miliamps = 0;
-  corrOk = (acsCeroMv > 1500 && acsCeroMv < 3100);   // ~2500 mV si está bien conectado a 5 V
+  // Rango válido con divisor 2/3: 1667 ± ~300 mV
+  corrOk = (ACS_CERO_MV_CAL > 1300 && ACS_CERO_MV_CAL < 2000);
+  prefs.putFloat("acs0", ACS_CERO_MV_CAL);
+  Serial.printf("# ACS712 cero calibrado: %.0f mV (esperado ~1667 mV con divisor 2/3)\\n", ACS_CERO_MV_CAL);
 }
+
+// Calibra sensibilidad: pasar corriente conocida (mA) por el ACS712 y ejecutar: acscal <mA>
+// Ejemplo: acscal 1000  (con 1A conocida)
+void calibrarSensibilidadACS(float corrienteConocida_mA) {
+  if (corrienteConocida_mA <= 0) {
+    Serial.println("# Uso: acscal <mA_conocidos>  (ej. acscal 1000 para 1A)");
+    return;
+  }
+  float suma = 0;
+  for (int i = 0; i < 200; i++) { suma += acsLeerMvRaw(); delay(2); }
+  float mvConCorriente = suma / 200;
+  float mvPorA_enADC = (mvConCorriente - ACS_CERO_MV_CAL) / (corrienteConocida_mA / 1000.0f);
+  ACS_MV_POR_A_CAL = mvPorA_enADC;
+  prefs.putFloat("acs_mv_a", ACS_MV_POR_A_CAL);
+  Serial.printf("# ACS712 sensibilidad calibrada: %.1f mV/A (en ADC, nominal 44.0)\\n", ACS_MV_POR_A_CAL);
+  Serial.printf("#   Cero: %.0f mV  |  Con %.0f mA: %.0f mV\\n", ACS_CERO_MV_CAL, corrienteConocida_mA, mvConCorriente);
+}
+
+// Lectura de corriente con media móvil (32 muestras) + EMA (alpha=0.15)
 void leerCorriente() {
-  float ma = (acsLeerMv() - acsCeroMv) / ACS_MV_POR_A * 1000.0f;
-  miliamps += ACS_ALPHA * (ma - miliamps);
+  float mv = acsLeerMvRaw();
+
+  // Media móvil
+  acsMovingAvg -= acsBufferFull ? acsBuffer[acsIdx] : 0;
+  acsBuffer[acsIdx] = mv;
+  acsMovingAvg += mv;
+  acsIdx = (acsIdx + 1) % ACS_VENTANA;
+  if (acsIdx == 0) acsBufferFull = true;
+
+  float mvAvg = acsMovingAvg / (acsBufferFull ? ACS_VENTANA : acsIdx);
+
+  // Conversión a mA usando valores calibrados (en ADC)
+  float maRaw = (mvAvg - ACS_CERO_MV_CAL) / ACS_MV_POR_A_CAL * 1000.0f;
+
+  // Filtro EMA
+  acsFiltered += ACS_EMA_ALPHA * (maRaw - acsFiltered);
+  miliamps = acsFiltered;
   voltios = V_FUENTE;
 }
 
@@ -246,6 +317,34 @@ float control(float ref, float medida, float dt) {
   if (u > PWM_MAX) { u = PWM_MAX; if (e < 0) integ = iNew; }
   else if (u < 0)  { u = 0;       if (e > 0) integ = iNew; }
   else integ = iNew;
+  return u;
+}
+
+// ============================================================
+//                    PI DE CORRIENTE / PAR
+// ============================================================
+// Conversión par (mNm) <-> corriente (mA)
+float corrienteATorque(float corriente_mA) {
+  if (ACS_KT <= 0) return 0;
+  return corriente_mA * ACS_KT / 1000.0f;  // tau(mNm) = I(mA) * Kt(mNm/A) / 1000
+}
+
+float torqueACorriente(float torque_mNm) {
+  if (ACS_KT <= 0) return 0;
+  return torque_mNm * 1000.0f / ACS_KT;    // I(mA) = tau(mNm) * 1000 / Kt(mNm/A)
+}
+
+// PI de corriente: ref_mA y medida_mA en mA, devuelve PWM (-1023..1023)
+float controlCorriente(float ref_mA, float medida_mA, float dt) {
+  float e = ref_mA - medida_mA;
+  float iNew = integ_I + Ki_I * e * dt;
+  float u = Kp_I * e + iNew;   // Sin feedforward en lazo de corriente
+  
+  // Anti-windup
+  if (u > PWM_MAX) { u = PWM_MAX; if (e < 0) integ_I = iNew; }
+  else if (u < -PWM_MAX) { u = -PWM_MAX; if (e > 0) integ_I = iNew; }
+  else integ_I = iNew;
+  
   return u;
 }
 
@@ -399,11 +498,11 @@ void imprimirEstado() {
   Serial.printf("# [CAL] CPR=%.1f | factor lazo abierto=%.3f | autocal al encender=%d | offset sensor=%.1f grados\n",
                 CPR, FACTOR_LA, autoInicio, OFFSET_DEG);
   if (hayMarca) Serial.printf("# Ultima marca del sensor: %.1f grados (ancho %.1f)\n", ultimaMarca / CPR * 360.0f, anchoMarcaDeg);
-  Serial.printf("# ACS712: %s  cero %.0f mV  %.0f mA (limite %.0f mA) | FC-51: %s | LCD: %s | motor invertido: %s\n",
-                corrOk ? "OK" : "REVISA", acsCeroMv, miliamps, I_LIM,
+  Serial.printf("# ACS712: %s  cero %.0f mV  sens %.1f mV/A  %.0f mA (limite %.0f mA) | FC-51: %s | LCD: %s | motor invertido: %s\n",
+                corrOk ? "OK" : "REVISA", ACS_CERO_MV_CAL, ACS_MV_POR_A_CAL, miliamps, I_LIM,
                 digitalRead(PIN_SENSOR) == LOW ? "DETECTA" : "libre", lcdOk ? "OK" : "no",
                 motorInvertido ? "si" : "no");
-  Serial.printf("# Telemetria: formato %d (0 CSV, 1 Arduino, 2 Teleplot), cada %d ms\n", formatoTx, periodoTx);
+  Serial.printf("# Kt: %.1f mNm/A | Telemetria: formato %d (0 CSV, 1 Arduino, 2 Teleplot), cada %d ms\n", ACS_KT, formatoTx, periodoTx);
 }
 
 void imprimirAyuda() {
@@ -422,6 +521,9 @@ void imprimirAyuda() {
   Serial.println("#           pa 100 = amplitud | pt 10 = duracion | px 2 = extra | perf = ver valores");
   Serial.println("# PRUEBAS:  t todo | t i2c | t lcd | t acs | t enc | t fc | t motor   (s = salir)");
   Serial.println("# MOTOR:    x = invertir sentido | ac = cero del ACS712 (motor parado)");
+  Serial.println("# ACS712:   acscal <mA> = calibrar sensibilidad (ej. acscal 1000 con 1A) | acsof <mV> = offset cero");
+  Serial.println("# PAR/CORR: tc = modo par (mNm) | ti = modo corriente (mA) | s = parar");
+  Serial.println("# PAR:      kt <mNm/A> = constante de par motor (ej. kt 12.5) | kpi <val> | kii <val> = PI corriente");
   Serial.println("# AJUSTES:  pm ra vp kp ki il  (ej. kp 2, il 1500)");
   Serial.println("# g = estado  h = ayuda");
 }
@@ -466,16 +568,16 @@ bool testLCD() {
 bool testACS(uint32_t ms) {
   setMotor(0); delay(200);
   calibrarCeroACS();
-  Serial.printf("#   cero del ACS712 = %.0f mV (debe salir ~2500)\n", acsCeroMv);
+  Serial.printf("#   cero del ACS712 = %.0f mV (debe salir ~1667 con divisor 2/3)\n", ACS_CERO_MV_CAL);
   uint32_t t0 = millis();
   while (millis() - t0 < ms) {
     leerCorriente();
-    Serial.printf("#   %6.0f mV   %6.0f mA\n", acsLeerMv(), miliamps);
+    Serial.printf("#   %6.0f mV   %6.0f mA\n", acsLeerMvRaw(), miliamps);
     if (pidioSalir()) break;
     delay(300);
   }
   Serial.printf("# [%s] ACS712: %s\n", OKF(corrOk), corrOk ? "cero correcto (ruido normal +-100 mA)" :
-                "el cero no esta cerca de 2500 mV: revisa VCC 5V, GND y OUT->D34");
+                "el cero no esta cerca de 1667 mV: revisa VCC 5V, GND, divisor 10k/20k y OUT->D34");
   return corrOk;
 }
 
@@ -638,7 +740,7 @@ void leerComandos() {
   if (cmd == "ac") {
     pararTodo(); setMotor(0); delay(300);
     calibrarCeroACS();
-    Serial.printf("# ACS712: cero = %.0f mV %s\n", acsCeroMv, corrOk ? "" : "(raro: deberia ser ~2500)");
+    Serial.printf("# ACS712: cero = %.0f mV %s\n", ACS_CERO_MV_CAL, corrOk ? "" : "(raro: deberia ser ~1667)");
     return;
   }
   if (cmd == "m") { monitorOn = !monitorOn; Serial.println(monitorOn ? "# Monitor ENCENDIDO (m = apagar)" : "# Monitor apagado"); return; }
@@ -688,14 +790,28 @@ void leerComandos() {
     return;
   }
   if (cmd == "v") {
-    pararTodo(); modoPos = false;
+    pararTodo(); modoPos = false; modoCorriente = false;
     Serial.println("# MODO VELOCIDAD: escribe RPM (1..130)");
+    return;
+  }
+  if (cmd == "tc") {  // Torque Control mode (mNm)
+    pararTodo(); modoPos = false; modoCorriente = true; modoTorque = true; integ_I = 0;
+    torqueObjetivo = 0; corrienteObjetivo = 0;
+    Serial.println("# MODO PAR: escribe objetivo en mNm (ej. 50, -30, 0)");
+    Serial.printf("# Kt = %.1f mNm/A  ->  1 mNm = %.1f mA\n", ACS_KT, 1000.0f/ACS_KT);
+    return;
+  }
+  if (cmd == "ti") {  // Current Control mode (mA direct)
+    pararTodo(); modoPos = false; modoCorriente = true; modoTorque = false; integ_I = 0;
+    corrienteObjetivo = 0; torqueObjetivo = 0;
+    Serial.println("# MODO CORRIENTE DIRECTA: escribe objetivo en mA (ej. 500, -300, 0)");
     return;
   }
   if (cmd == "s") {
     if (perfil != P_NADA) terminarPerfil("s");
     if (estCal != CAL_NO) { estCal = CAL_NO; Serial.println("# Calibracion cancelada"); }
     if (modoPos) { moviendo = false; objetivoDeg = posicionActual(); Serial.println("# Movimiento detenido"); }
+    else if (modoCorriente) { modoCorriente = false; torqueObjetivo = 0; corrienteObjetivo = 0; integ_I = 0; Serial.println("# Modo par/corriente detenido"); }
     else         { refTeclado = 0; Serial.println("# Parando con rampa"); }
     return;
   }
@@ -710,6 +826,19 @@ void leerComandos() {
       moviendo = (fabsf(v) > 0);
       ultimoGiro = v;
       Serial.printf("# Girando %.1f grados%s\n", v, usarEncoder ? "" : " (aproximado, sin encoder)");
+    } else if (modoCorriente) {
+      // En modo corriente/par: número = objetivo
+      if (modoTorque) {
+        // Modo TC: v es par en mNm
+        torqueObjetivo = v;
+        corrienteObjetivo = torqueACorriente(torqueObjetivo);
+        Serial.printf("# Par objetivo: %.1f mNm  (-> %.1f mA)\n", torqueObjetivo, corrienteObjetivo);
+      } else {
+        // Modo TI: v es corriente en mA
+        corrienteObjetivo = v;
+        torqueObjetivo = corrienteATorque(corrienteObjetivo);
+        Serial.printf("# Corriente objetivo: %.1f mA  (-> %.1f mNm)\n", corrienteObjetivo, torqueObjetivo);
+      }
     } else {
       refTeclado = constrain(v, 0, RPM_MAX);
       Serial.printf("# Objetivo: %.0f RPM\n", refTeclado);
@@ -718,6 +847,44 @@ void leerComandos() {
   }
   if (cmd == "g") { imprimirEstado(); return; }
   if (cmd == "h") { imprimirAyuda(); return; }
+
+  // ---------- ACS712 / Torque calibration commands ----------
+  if (cmd.startsWith("acscal ")) {
+    float v = cmd.substring(7).toFloat();
+    calibrarSensibilidadACS(v);
+    return;
+  }
+  if (cmd.startsWith("acsof ")) {
+    float v = cmd.substring(6).toFloat();
+    ACS_CERO_MV_CAL = v;
+    prefs.putFloat("acs0", ACS_CERO_MV_CAL);
+    calibrarCeroACS();
+    return;
+  }
+  if (cmd.startsWith("kt ")) {
+    float v = cmd.substring(3).toFloat();
+    ACS_KT = max(0.1f, v);
+    prefs.putFloat("kt", ACS_KT);
+    Serial.printf("# Kt = %.1f mNm/A (guardado)\n", ACS_KT);
+    imprimirEstado();
+    return;
+  }
+  if (cmd.startsWith("kpi ")) {
+    float v = cmd.substring(4).toFloat();
+    Kp_I = v; integ_I = 0;
+    prefs.putFloat("kpi", Kp_I);
+    Serial.printf("# Kp_I = %.3f (guardado)\n", Kp_I);
+    imprimirEstado();
+    return;
+  }
+  if (cmd.startsWith("kii ")) {
+    float v = cmd.substring(4).toFloat();
+    Ki_I = v; integ_I = 0;
+    prefs.putFloat("kii", Ki_I);
+    Serial.printf("# Ki_I = %.3f (guardado)\n", Ki_I);
+    imprimirEstado();
+    return;
+  }
 
   // ---------- Ajustes "xx valor" ----------
   if (cmd.length() > 3 && cmd.charAt(2) == ' ') {
@@ -746,6 +913,17 @@ void leerComandos() {
       ultimoGiro = 0;
       return;
     }
+    // ACS712 / Torque calibration
+    else if (k == "kt") { ACS_KT = max(0.1f, v); prefs.putFloat("kt", ACS_KT); Serial.printf("# Kt = %.1f mNm/A (guardado)\\n", ACS_KT); }
+    else if (k == "ac") {  // acsmv / acsof - need 3+ chars to distinguish from "ac" command
+      if (cmd.length() > 5 && cmd.charAt(5) == ' ') {
+        String k3 = cmd.substring(0, 5);
+        float v3 = cmd.substring(6).toFloat();
+        if (k3 == "acs_m") { ACS_MV_POR_A_CAL = max(1.0f, v3); prefs.putFloat("acs_mv_a", ACS_MV_POR_A_CAL); Serial.printf("# ACS mV/A = %.1f (guardado)\\n", ACS_MV_POR_A_CAL); }
+        else if (k3 == "acs_o") { ACS_CERO_MV_CAL = v3; prefs.putFloat("acs0", ACS_CERO_MV_CAL); calibrarCeroACS(); }
+        else { Serial.println("# Comando no reconocido (h = ayuda)"); return; }
+      } else { Serial.println("# Uso: acsmv <mV/A>  o  acsof <mV>"); return; }
+    }
     else { Serial.println("# Comando no reconocido (h = ayuda)"); return; }
     imprimirEstado();
     return;
@@ -768,6 +946,14 @@ void actualizarLCD(float u) {
   } else if (perfil != P_NADA) {
     snprintf(l1, sizeof(l1), "%-7s r:%6.1f", NOMBRE_PERFIL[perfil], refAplicada);
     snprintf(l2, sizeof(l2), "rpm:%5.1f %4.0fmA", rpm, miliamps);
+  } else if (modoCorriente) {
+    if (modoTorque) {
+      snprintf(l1, sizeof(l1), "Par Obj:%7.1f", torqueObjetivo);
+      snprintf(l2, sizeof(l2), "Par Est:%7.1f", torqueEstimado);
+    } else {
+      snprintf(l1, sizeof(l1), "I  Obj:%7.1f", corrienteObjetivo);
+      snprintf(l2, sizeof(l2), "I  Est:%7.1f", miliamps);
+    }
   } else if (modoPos) {
     snprintf(l1, sizeof(l1), "Obj:%8.1f gr ", objetivoDeg);
     snprintf(l2, sizeof(l2), "Pos:%8.1f%s", posicionActual(), usarEncoder ? " gr " : " LA ");
@@ -782,6 +968,7 @@ void actualizarLCD(float u) {
 int modoNumero() {
   if (estCal != CAL_NO) return 3;
   if (perfil != P_NADA) return 2;
+  if (modoCorriente) return 4;  // 4 = modo corriente/par
   return modoPos ? 1 : 0;
 }
 
@@ -789,16 +976,20 @@ void enviarTelemetria(float u, int sens) {
   float pos = posicionActual();
   int s = (sens == LOW) ? 1 : 0;
   if (formatoTx == 0) {
-    // D,t_ms,modo,ref_rpm,rpm,obj_deg,pos_deg,pwm,mA,V,sensor,acel_ref
-    Serial.printf("D,%lu,%d,%.2f,%.2f,%.2f,%.2f,%.0f,%.1f,%.3f,%d,%.2f\n",
+    // D,t_ms,modo,ref_rpm,rpm,obj_deg,pos_deg,pwm,mA,V,sensor,acel_ref,tau_obj,tau_est,I_obj,I_est
+    Serial.printf("D,%lu,%d,%.2f,%.2f,%.2f,%.2f,%.0f,%.1f,%.3f,%d,%.2f,%.2f,%.2f,%.1f,%.1f\n",
                   (unsigned long)millis(), modoNumero(), refAplicada, rpm, objetivoDeg, pos, u,
-                  miliamps, voltios, s, aceleracion);
+                  miliamps, voltios, s, aceleracion,
+                  torqueObjetivo, torqueEstimado, corrienteObjetivo, miliamps);
   } else if (formatoTx == 1) {
     if (modoPos) Serial.printf("obj:%.1f,pos:%.1f,pwm:%.0f,mA:%.0f\n", objetivoDeg, pos, u, miliamps);
+    else if (modoCorriente) Serial.printf("tau_obj:%.1f,tau_est:%.1f,I_obj:%.1f,I_est:%.1f,pwm:%.0f\n", torqueObjetivo, torqueEstimado, corrienteObjetivo, miliamps, u);
     else         Serial.printf("ref:%.1f,rpm:%.1f,pwm:%.0f,mA:%.0f,acel:%.1f\n", refAplicada, rpm, u, miliamps, aceleracion);
   } else {
     Serial.printf(">ref:%.2f\n>rpm:%.2f\n>pos:%.2f\n>obj:%.2f\n>pwm:%.0f\n>mA:%.1f\n>V:%.2f\n>sensor:%d\n>acel:%.2f\n",
                   refAplicada, rpm, pos, objetivoDeg, u, miliamps, voltios, s, aceleracion);
+    Serial.printf(">tau_obj:%.2f\n>tau_est:%.2f\n>I_obj:%.1f\n>I_est:%.1f\n",
+                  torqueObjetivo, torqueEstimado, corrienteObjetivo, miliamps);
   }
 }
 
@@ -811,11 +1002,16 @@ void setup() {
   delay(300);
 
   prefs.begin("pendulo2", false);   // nombre nuevo: empieza limpio con el CPR de este motor
-  CPR        = prefs.getFloat("cpr", CPR_FABRICA);
-  FACTOR_LA  = prefs.getFloat("fla", 1.0);
-  autoInicio = prefs.getBool("ai", false);
-  OFFSET_DEG = prefs.getFloat("of", 0.0);
-  motorInvertido = prefs.getBool("inv", false);
+  CPR             = prefs.getFloat("cpr", CPR_FABRICA);
+  FACTOR_LA       = prefs.getFloat("fla", 1.0);
+  autoInicio      = prefs.getBool("ai", false);
+  OFFSET_DEG      = prefs.getFloat("of", 0.0);
+  motorInvertido  = prefs.getBool("inv", false);
+  ACS_CERO_MV_CAL = prefs.getFloat("acs0", ACS_CERO_MV_NOMINAL);
+  ACS_MV_POR_A_CAL = prefs.getFloat("acs_mv_a", ACS_MV_POR_A_NOMINAL);
+  ACS_KT          = prefs.getFloat("kt", 10.0);
+  Kp_I            = prefs.getFloat("kpi", 0.5);
+  Ki_I            = prefs.getFloat("kii", 10.0);
 
   pinMode(PIN_IN1, OUTPUT);
   pinMode(PIN_IN2, OUTPUT);
@@ -839,11 +1035,13 @@ void setup() {
   analogSetPinAttenuation(PIN_ACS, ADC_11db);   // rango ~0..3.1 V
   delay(200);
   calibrarCeroACS();                            // motor parado
-  randomSeed(micros() ^ (uint32_t)(acsCeroMv * 10));
+  randomSeed(micros() ^ (uint32_t)(ACS_CERO_MV_CAL * 10));
 
   Serial.println("\n# ===== PENDULO PID (PlatformIO) =====");
-  Serial.printf("# LCD: %s | ACS712: %s (cero %.0f mV)\n", lcdOk ? "OK" : "no conectada",
-                corrOk ? "OK" : "REVISA (cero fuera de rango)", acsCeroMv);
+  Serial.printf("# LCD: %s | ACS712: %s (cero %.0f mV, sens %.1f mV/A @ADC)\n", 
+                lcdOk ? "OK" : "no conectada",
+                corrOk ? "OK" : "REVISA (cero fuera de rango)", 
+                ACS_CERO_MV_CAL, ACS_MV_POR_A_CAL);
   imprimirAyuda();
   imprimirEstado();
 
@@ -936,6 +1134,16 @@ void loop() {
       u = (refAplicada > 0) ? control(refAplicada, rpm, dt) : 0;
       if (refAplicada <= 0) integ = 0;
     }
+
+  } else if (modoCorriente) {
+    // ================= CONTROL DE CORRIENTE / PAR =================
+    leerCorriente();  // Asegurar corriente actualizada
+    torqueEstimado = corrienteATorque(miliamps);
+    // corrienteObjetivo ya viene seteado por el usuario (tc: calculado de torque, ti: directo)
+    
+    float u_corr = controlCorriente(corrienteObjetivo, miliamps, dt);
+    u = u_corr;
+    refAplicada = torqueObjetivo;  // Para telemetría: mostrar par objetivo
 
   } else if (modoPos) {
     // ================= POSICIÓN =================
