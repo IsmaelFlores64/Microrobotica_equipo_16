@@ -1,7 +1,6 @@
 /*
   PÉNDULO PID – ESP32 (proyecto PlatformIO / VS Code)
   ===================================================
-  Basado en el código de Francisco (velocidad / posición / calibración por teclado) +
     - Sensor de corriente ACS712-30A (salida analógica a D34)
     - Sensor FC-51 que ve la marca del péndulo (D19)
     - AUTOCALIBRACIÓN del encoder con el FC-51 (con "c", "autocal" o el botón BOOT)
