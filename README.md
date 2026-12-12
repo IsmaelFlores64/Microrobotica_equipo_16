@@ -1,7 +1,8 @@
-# Microrobotica
 # Péndulo PID · Control de torque por corriente
 
-Proyecto de control de un péndulo accionado por motorreductor GA25-370 con encoder. El ESP32 mide la corriente del motor con un sensor ACS712-30A, estima el torque a partir de esa corriente y ajusta el PWM mediante un lazo PI de corriente para mantener el torque objetivo. Un sensor FC-51 sirve como referencia de posición del péndulo y el LCD I2C muestra las RPM, el ángulo y la corriente.
+**Microrobótica**
+
+Proyecto de control de un péndulo accionado por un motorreductor GA25-370 con encoder. El ESP32 mide la corriente del motor con un sensor ACS712-30A, estima el torque a partir de esa corriente y ajusta el PWM mediante un lazo PI de corriente para mantener el torque objetivo. Un sensor FC-51 sirve como referencia de posición del péndulo y el LCD I2C muestra las RPM, el ángulo y la corriente.
 
 ---
 
@@ -23,7 +24,11 @@ Proyecto de control de un péndulo accionado por motorreductor GA25-370 con enco
 
 ## 2. Diagrama de conexiones
 
-El diagrama completo está en `conexiones_pendulo.png`. A continuación se resumen las conexiones principales.
+![alt text](image-1.png)
+
+*Figura 1. Conexiones del ESP32 con el L298N, ACS712, FC-51, LCD I2C y motor GA25-370.*
+
+A continuación se resumen las conexiones principales.
 
 ### 2.1 Alimentación
 
@@ -57,8 +62,9 @@ El diagrama completo está en `conexiones_pendulo.png`. A continuación se resum
 
 - **Quitar el jumper de ENA**: el PWM llega por D25 y no debe haber un puente fijo en ENA.
 - **Línea punteada del diagrama**: el 5 V del L298N va al VIN del ESP32 solo cuando ya no se use el cable USB. No conectar ambos al mismo tiempo.
-- **Revisar los colores del encoder** antes de conectar. Un cableado invertido no daña el sistema, pero produce conteos incorrectos.
+- **Revisar los colores del encoder** antes de conectar. Si se intercambian los canales C1 y C2, solo se invierte el sentido del conteo; pero si se invierten VCC y GND, el encoder puede dañarse.
 - El ACS712 entrega su salida a D34, que es un pin ADC1. Los pines ADC2 no funcionan correctamente cuando el WiFi está activo.
+- La entrada del ADC del ESP32 admite como máximo 3.3 V. El ACS712 se alimenta a 5 V y su salida está centrada en 2.5 V, por lo que con las corrientes de este motor (hasta unos 3 A) la señal se mantiene por debajo de 3.3 V. Aun así, un divisor de tensión en la salida añade un margen de seguridad.
 
 ---
 
@@ -119,7 +125,7 @@ El sistema tiene dos niveles: un **lazo externo de torque** (definido por el usu
 4. Se convierte la lectura de mV a amperios con el offset y la sensibilidad calibrados.
 5. Se filtra la lectura con un promedio móvil.
 6. El controlador PI calcula el ciclo de trabajo del PWM.
-7. El PWM sale por D25 (ENA) y el sentido por D26 e D27 (IN1, IN2).
+7. El PWM sale por D25 (ENA) y el sentido por D26 y D27 (IN1, IN2).
 
 ### 4.2 Controlador PI
 
@@ -152,3 +158,43 @@ Este valor se grafica en Teleplot junto con la corriente medida. Con esto se com
 1. **Sin carga**: verificar que el PWM sube y baja con el torque objetivo, y que la corriente sigue a I_ref.
 2. **Con carga o frenando el eje con la mano**: la corriente aumenta para mantener el torque. Esto demuestra que el sistema mantiene el torque.
 3. **Graficar en Teleplot**: torque objetivo frente a torque estimado. La diferencia debe mantenerse pequeña en régimen permanente.
+
+---
+
+## 5. Código
+
+El programa completo está en [`pendulo_pid.ino`](pendulo_pid.ino).
+
+### 5.1 Librerías
+
+- `LiquidCrystal I2C` (Frank de Brabander), instalable desde el Gestor de librerías del Arduino IDE.
+- `Wire` (incluida con el núcleo del ESP32).
+
+### 5.2 Puesta en marcha
+
+1. Conectar todo según el diagrama de la sección 2.
+2. Cargar `pendulo_pid.ino` en el ESP32 (placa *ESP32 Dev Module*).
+3. Abrir el monitor serie a **115200 baudios** con fin de línea `\n`.
+4. Al arrancar, el programa calibra el offset del ACS712 con el motor detenido y sin carga.
+5. Enviar el torque objetivo en N·m.
+
+### 5.3 Comandos por el monitor serie
+
+| Comando | Acción |
+|---|---|
+| `0.05` o `t0.05` | Torque objetivo de 0.05 N·m (un valor negativo invierte el sentido) |
+| `0` | Detiene el motor |
+| `kp30` | Cambia Kp |
+| `ki150` | Cambia Ki |
+
+### 5.4 Parámetros que hay que revisar
+
+- `KT`: 0.0433 N·m/A de la hoja de datos, o el valor experimental de la sección 3.3.
+- `ENC_PPR`: pulsos por vuelta del encoder del motor (11 en el código). Verificar con la hoja de datos del motor.
+- `ENC_SIGN`: poner `-1` si el sentido positivo de las RPM sale invertido.
+- `I_REF_MAX`: límite de corriente objetivo (2 A). El L298N soporta unos 2 A por canal, aunque el motor llegue a 3 A con el eje detenido.
+- `DIV_FACTOR`: 1.0 si el ACS712 va directo a D34; si se agrega un divisor de tensión, usar (R1+R2)/R2.
+
+### 5.5 Gráficas en Teleplot
+
+El código imprime las variables `tau_ref`, `tau_est`, `I_ref`, `I_med`, `pwm` y `rpm` en formato `>nombre:valor`. Con la extensión Teleplot de VS Code conectada al puerto serie se grafican directamente.
