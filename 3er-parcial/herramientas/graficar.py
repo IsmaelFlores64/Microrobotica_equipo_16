@@ -32,8 +32,9 @@ from datetime import datetime
 
 import numpy as np
 
-COLUMNAS = ["t_ms", "modo", "ref_rpm", "rpm", "obj_deg", "pos_deg", "pwm", "mA", "V", "sensor", "acel_ref"]
-MODOS = {0: "velocidad", 1: "posicion", 2: "perfil", 3: "calibracion"}
+COLUMNAS = ["t_ms", "modo", "ref_rpm", "rpm", "obj_deg", "pos_deg", "pwm", "mA", "V", "sensor", "acel_ref",
+            "tau_obj", "tau_est", "I_obj", "I_est"]
+MODOS = {0: "velocidad", 1: "posicion", 2: "perfil", 3: "calibracion", 4: "corriente/par"}
 
 
 # ----------------------------------------------------------------------------- conexión
@@ -119,6 +120,7 @@ class Simulador:
     def _ciclo(self):
         dt = 0.02
         ref_ant = 0
+        Kt = 12.5  # mNm/A típico para simulación
         while self.vivo:
             if self.perfil:
                 tipo, A, T, x, ti = self.perfil
@@ -135,12 +137,18 @@ class Simulador:
             self.pos += self.rpm * 6 * dt
             pwm = 0 if self.ref <= 0 else 250 + self.ref / 130 * 773
             mA = 120 + 6 * self.rpm + 2.5 * abs(self.ref - self.rpm) * 10 + random.gauss(0, 8)
+            # Simular valores de par/corriente objetivo
+            tau_obj = 0.0
+            tau_est = mA * Kt / 1000.0
+            I_obj = 0.0
+            I_est = mA
             acel = (self.ref - ref_ant) / dt
             ref_ant = self.ref
             sensor = 1 if (self.pos % 360) < 4 else 0
             modo = 2 if self.perfil else 0
             self.q.put(f"D,{int((time.time() - self.t0) * 1000)},{modo},{self.ref:.2f},{self.rpm:.2f},0,{self.pos:.2f},"
-                       f"{pwm:.0f},{mA:.1f},{12 - mA / 2000:.3f},{sensor},{acel:.2f}\n")
+                       f"{pwm:.0f},{mA:.1f},{12 - mA / 2000:.3f},{sensor},{acel:.2f},"
+                       f"{tau_obj:.2f},{tau_est:.2f},{I_obj:.1f},{I_est:.1f}\n")
             time.sleep(dt)
 
 
@@ -165,6 +173,21 @@ def guardar_prueba(filas, nombre, carpeta, info=""):
     return base
 
 
+def normalizar_fila(fila):
+    """Convierte fila de 11 columnas (formato viejo) a 15 columnas (nuevo)."""
+    if len(fila) == 11:
+        # Formato viejo: añadir tau_obj, tau_est, I_obj, I_est como ceros
+        return list(fila) + [0.0, 0.0, 0.0, 0.0]
+    elif len(fila) == 15:
+        return list(fila)
+    else:
+        # Longitud inesperada - rellenar o truncar
+        result = list(fila)
+        while len(result) < 15:
+            result.append(0.0)
+        return result[:15]
+
+
 def leer_csv(ruta):
     titulo = ""
     datos = []
@@ -177,7 +200,8 @@ def leer_csv(ruta):
                 continue
             if fila[0] == "t_s":
                 continue
-            datos.append([float(x) for x in fila])
+            # Normalizar fila (formato viejo 11 cols -> nuevo 15 cols)
+            datos.append(normalizar_fila([float(x) for x in fila]))
     return titulo, np.array(datos)
 
 
@@ -186,13 +210,20 @@ def metricas(d):
     e = ref - rpm
     dt = np.diff(t, prepend=t[0])
     energia = float(np.sum(V * mA / 1000 * dt))
-    return {
+    m = {
         "RMSE (rpm)": float(np.sqrt(np.mean(e ** 2))),
         "Error max (rpm)": float(np.max(np.abs(e))),
         "Corriente media (mA)": float(np.mean(mA)),
         "Corriente pico (mA)": float(np.max(mA)),
         "Energia (J)": energia,
     }
+    # Métricas de par si hay datos (columnas 11-14)
+    if d.shape[1] >= 15:
+        tau_obj, tau_est = d[:, 11], d[:, 12]
+        e_tau = tau_obj - tau_est
+        m["RMSE par (mNm)"] = float(np.sqrt(np.mean(e_tau ** 2)))
+        m["Error max par (mNm)"] = float(np.max(np.abs(e_tau)))
+    return m
 
 
 def graficar_reporte(ruta_csv, mostrar=True):
@@ -210,11 +241,16 @@ def graficar_reporte(ruta_csv, mostrar=True):
     acel_med = np.gradient(rpm_s, t)
     m = metricas(d)
 
+    # Verificar si hay datos de par (formato nuevo >= 15 columnas)
+    tiene_par = d.shape[1] >= 15
+    if tiene_par:
+        tau_obj, tau_est, I_obj, I_est = d[:, 11], d[:, 12], d[:, 13], d[:, 14]
+
     if mostrar:
-        fig, ax = plt.subplots(4, 1, figsize=(11, 11), sharex=True)
+        fig, ax = plt.subplots(5 if tiene_par else 4, 1, figsize=(11, 13 if tiene_par else 11), sharex=True)
     else:
-        fig = Figure(figsize=(11, 11))
-        ax = fig.subplots(4, 1, sharex=True)
+        fig = Figure(figsize=(11, 13 if tiene_par else 11))
+        ax = fig.subplots(5 if tiene_par else 4, 1, sharex=True)
     fig.suptitle(f"{os.path.basename(ruta_csv)}\n{titulo}", fontsize=11)
     ax[0].plot(t, ref, label="Referencia", lw=2)
     ax[0].plot(t, rpm, label="Medida (encoder)", lw=1.2)
@@ -229,13 +265,31 @@ def graficar_reporte(ruta_csv, mostrar=True):
     ax[2].plot(t, acel_med, label="Aceleración medida", lw=1, alpha=.8)
     ax[2].set_ylabel("Aceleración (RPM/s)"); ax[2].legend(loc="upper right"); ax[2].grid(alpha=.3)
 
-    ax[3].plot(t, mA, color="tab:purple", label="Corriente")
-    ax[3].set_ylabel("Corriente (mA)"); ax[3].grid(alpha=.3)
-    ax3b = ax[3].twinx()
-    ax3b.plot(t, pwm, color="tab:gray", lw=.8, alpha=.7, label="PWM")
-    ax3b.set_ylabel("PWM (0-1023)")
-    ax[3].legend(loc="upper left"); ax3b.legend(loc="upper right")
-    ax[3].set_xlabel("Tiempo (s)")
+    if tiene_par:
+        # Subplot 3: Par objetivo vs estimado
+        ax[3].plot(t, tau_obj, label="Par objetivo (mNm)", lw=2, color="tab:blue")
+        ax[3].plot(t, tau_est, label="Par estimado (mNm)", lw=1.2, color="tab:orange")
+        ax[3].set_ylabel("Par (mNm)"); ax[3].legend(loc="upper right"); ax[3].grid(alpha=.3)
+        
+        # Subplot 4: Corriente objetivo vs medida
+        ax[4].plot(t, I_obj, label="I objetivo (mA)", lw=2, color="tab:green", linestyle="--")
+        ax[4].plot(t, I_est, label="I medido (mA)", lw=1.2, color="tab:red")
+        ax[4].plot(t, mA, color="tab:purple", label="Corriente (ACS712)", lw=1, alpha=0.7)
+        ax[4].set_ylabel("Corriente (mA)"); ax[4].legend(loc="upper left"); ax[4].grid(alpha=.3)
+        ax4b = ax[4].twinx()
+        ax4b.plot(t, pwm, color="tab:gray", lw=.8, alpha=.7, label="PWM")
+        ax4b.set_ylabel("PWM (0-1023)")
+        ax[4].legend(loc="upper left"); ax4b.legend(loc="upper right")
+        ax[4].set_xlabel("Tiempo (s)")
+    else:
+        # Formato viejo: solo corriente y PWM
+        ax[3].plot(t, mA, color="tab:purple", label="Corriente")
+        ax[3].set_ylabel("Corriente (mA)"); ax[3].grid(alpha=.3)
+        ax3b = ax[3].twinx()
+        ax3b.plot(t, pwm, color="tab:gray", lw=.8, alpha=.7, label="PWM")
+        ax3b.set_ylabel("PWM (0-1023)")
+        ax[3].legend(loc="upper left"); ax3b.legend(loc="upper right")
+        ax[3].set_xlabel("Tiempo (s)")
     fig.tight_layout()
     png = os.path.splitext(ruta_csv)[0] + ".png"
     fig.savefig(png, dpi=130)
@@ -292,10 +346,12 @@ def en_vivo(args):
                 continue
             if linea.startswith("D,"):
                 p = linea.split(",")
-                if len(p) != len(COLUMNAS) + 1:
+                # Aceptar tanto formato viejo (11 cols + 1 = 12) como nuevo (15 cols + 1 = 16)
+                if len(p) not in (12, 16):
                     continue
                 try:
                     v = [float(x) for x in p[1:]]
+                    v = normalizar_fila(v)
                 except ValueError:
                     continue
                 with candado:
@@ -342,7 +398,7 @@ def en_vivo(args):
     threading.Thread(target=lector, daemon=True).start()
     threading.Thread(target=teclado, daemon=True).start()
 
-    fig, ax = plt.subplots(5, 1, figsize=(10, 11), sharex=True)
+    fig, ax = plt.subplots(7, 1, figsize=(10, 14), sharex=True)
     fig.canvas.manager.set_window_title("Pendulo PID - sensores en vivo")
     l_ref, = ax[0].plot([], [], label="referencia", lw=2)
     l_rpm, = ax[0].plot([], [], label="RPM (encoder)")
@@ -360,7 +416,14 @@ def en_vivo(args):
     l_sen, = ax4b.plot([], [], color="tab:green", lw=1.2, drawstyle="steps-post", label="sensor FC-51 (1 = detecta)")
     ax4b.set_ylim(-0.1, 1.3); ax4b.set_yticks([0, 1]); ax4b.set_ylabel("Sensor")
     ax[4].legend(loc="upper left"); ax4b.legend(loc="upper right")
-    ax[4].set_xlabel("Tiempo (s)")
+    # Nuevos subplots para par y corriente objetivo vs medido
+    l_tau_obj, = ax[5].plot([], [], label="par objetivo (mNm)", lw=2, color="tab:blue")
+    l_tau_est, = ax[5].plot([], [], label="par estimado (mNm)", lw=1.2, color="tab:orange")
+    ax[5].set_ylabel("Par (mNm)"); ax[5].legend(loc="upper left"); ax[5].grid(alpha=.3)
+    l_i_obj, = ax[6].plot([], [], label="I objetivo (mA)", lw=2, color="tab:green", linestyle="--")
+    l_i_est, = ax[6].plot([], [], label="I medido (mA)", lw=1.2, color="tab:red")
+    ax[6].set_ylabel("Corriente (mA)"); ax[6].legend(loc="upper left"); ax[6].grid(alpha=.3)
+    ax[6].set_xlabel("Tiempo (s)")
     txt = fig.text(0.01, 0.995, "", va="top", fontsize=9, family="monospace")
 
     def actualizar(_):
@@ -375,15 +438,23 @@ def en_vivo(args):
             u = estado["ultimo"]
             grab = estado["grabando"]
         for l, y in ((l_ref, cols["ref_rpm"]), (l_rpm, cols["rpm"]), (l_obj, cols["obj_deg"]), (l_pos, cols["pos_deg"]),
-                     (l_pwm, cols["pwm"]), (l_ma, cols["mA"]), (l_v, cols["V"]), (l_sen, cols["sensor"])):
+                     (l_pwm, cols["pwm"]), (l_ma, cols["mA"]), (l_v, cols["V"]), (l_sen, cols["sensor"]),
+                     (l_tau_obj, cols["tau_obj"]), (l_tau_est, cols["tau_est"]),
+                     (l_i_obj, cols["I_obj"]), (l_i_est, cols["I_est"])):
             l.set_data(t, y)
         ax[0].set_xlim(max(t[0], t[-1] - args.ventana), t[-1] + 0.05)
         for a in ax:
             a.relim(); a.autoscale_view(scalex=False)
         if u:
-            txt.set_text(f"modo: {MODOS.get(int(u[1]), '?'):11s} ref {u[2]:6.1f}  rpm {u[3]:6.1f}  pos {u[5]:7.1f}°  "
-                         f"PWM {u[6]:4.0f}  {u[7]:5.0f} mA  {u[8]:5.2f} V  sensor {'DETECTA' if u[9] else 'libre'}"
-                         + ("   ● GRABANDO" if grab else ""))
+            modo_str = MODOS.get(int(u[1]), '?')
+            if modo_str == "corriente/par":
+                txt.set_text(f"modo: {modo_str:11s} tau_obj {u[11]:6.1f}  tau_est {u[12]:6.1f}  "
+                             f"I_obj {u[13]:5.1f}  I_est {u[14]:5.1f}  PWM {u[6]:4.0f}"
+                             + ("   ● GRABANDO" if grab else ""))
+            else:
+                txt.set_text(f"modo: {modo_str:11s} ref {u[2]:6.1f}  rpm {u[3]:6.1f}  pos {u[5]:7.1f}°  "
+                             f"PWM {u[6]:4.0f}  {u[7]:5.0f} mA  {u[8]:5.2f} V  sensor {'DETECTA' if u[9] else 'libre'}"
+                             + ("   ● GRABANDO" if grab else ""))
         return []
 
     anim = FuncAnimation(fig, actualizar, interval=100, cache_frame_data=False)  # noqa: F841
